@@ -1,0 +1,8 @@
+streamlit>=1.50
+numpy==2.4.6
+pandas==2.2.3
+scikit-learn==1.6.1
+xgboost==3.4.1
+catboost==1.2.10
+joblib==1.6.0
+shap==0.54.1
