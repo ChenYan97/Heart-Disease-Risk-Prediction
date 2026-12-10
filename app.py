@@ -524,6 +524,9 @@ with tab_assess:
 with tab_model:
     kf = SUP.get("kfold")
     k = kf["n_splits"] if kf else META.get("kfold_splits", 5)
+    _n_sp, _n_fo = SUP.get("n_splits_used", 3), SUP.get("n_folds_used", 0)
+    rel_basis = (f"the {_n_sp} train/test splits and the {_n_fo} cross-validation folds "
+                 f"({_n_sp + _n_fo} evaluations per agent)" if _n_fo else f"the {_n_sp} train/test splits")
     st.subheader("The agentic pipeline")
     st.markdown(
         "- **Data preparation** – column standardisation, duplicate & impossible-value removal, cross-filling of "
@@ -535,7 +538,7 @@ with tab_model:
         "- **Diagnostic Agent B (voting)** – CatBoost, Random Forest, XGBoost, an SVM and Logistic Regression each "
         "estimate the risk and their probabilities are averaged (soft voting).\n"
         f"- **Supervisory Agent** – validates both agents with **{k}-fold stratified cross-validation**, then scores each "
-        "agent's *reliability* = mean F1 ÷ (1 + std of F1 across three train/test splits), so an agent must be both "
+        f"agent's *reliability* = mean F1 ÷ (1 + std of F1 across {rel_basis}), so an agent must be both "
         "accurate **and** consistent. The final estimate is the reliability-weighted average of the two agents' "
         "probabilities.\n"
         "- **Interpretation** – SHAP shows which factors drive an individual estimate.")
@@ -548,7 +551,9 @@ with tab_model:
         agents_rfe = RFE.get("agents_use_rfe", True)
         st.markdown(
             f"RFE with 5-fold cross-validation (**RFECV**) repeatedly trains a **{RFE['selector'].replace('_', ' ')}** "
-            "model, removes the least important feature, and keeps the number of features that gives the best "
+            + ("model (the candidate with the best F1 on held-out data), " if RFE.get("selector_requested") == "auto"
+               else "model, ")
+            + "removes the least important feature, and keeps the number of features that gives the best "
             "cross-validated accuracy.\n\n"
             + (f"- The two **diagnostic agents** were trained on the **{len(AGENT_FEATS)} of {len(ALL_FEATS)}** features "
                f"RFECV kept on the {ag['fit_on'] if ag and ag.get('fit_on') else 'training data'} "
@@ -558,6 +563,19 @@ with tab_model:
                "to the cross-validation and the SHAP explanation only.\n")
             + f"- **Cross-validation** and the **SHAP explanation** use the **{len(sel['selected'])}** features RFECV kept "
             "on a separate 85/15 split of the data.")
+        _cmp = RFE.get("selector_comparison")
+        if _cmp is not None:
+            with st.expander("How the RFE selector model was chosen"):
+                _t = _cmp.copy()
+                _t["Role"] = ["✅ drives RFE" if m == RFE["selector"] else
+                              ("can be compared, cannot drive RFE" if m == "svm" else "") for m in _t["model"]]
+                _t["model"] = _t["model"].str.replace("_", " ").str.title()
+                _t = _t.rename(columns={"model": "Candidate model", "accuracy": "Accuracy", "f1_score": "F1-score"})
+                st.dataframe(_t.style.format({"Accuracy": "{:.3f}", "F1-score": "{:.3f}"}), hide_index=True, width="stretch")
+                st.caption("Each candidate was trained on the selection split and scored on its held-out part. RFE needs "
+                           "feature importances, so the RBF-kernel SVM is compared but never used as the selector."
+                           + ("" if RFE.get("selector_requested") == "auto" else
+                              " This model was trained with the selector forced to Gradient Boosting."))
         m1, m2, m3 = st.columns(3)
         m1.metric("Features available", len(ALL_FEATS))
         m2.metric("Used by the diagnostic agents", len(AGENT_FEATS))
@@ -597,7 +615,8 @@ with tab_model:
         st.caption(f"Each agent was trained and scored {k} times, every time holding out a different 1/{k} of the "
                    "data (class ratio preserved in every fold). Values are mean ± standard deviation across folds; "
                    "a small ± means the agent performs consistently regardless of which patients it is tested on."
-                   + (f" Cross-validation used the {kf['n_features']} RFE-selected features." if kf.get("n_features") else ""))
+                   + (f" Cross-validation used the {kf['n_features']} RFE-selected features." if kf.get("n_features") else "")
+                   + (" These per-fold results also feed the reliability scores below." if _n_fo else ""))
         mean_df, std_df = kf["mean"], kf["std"]
         view = pd.DataFrame({m: [f"{mean_df.loc[a, m]:.3f} ± {std_df.loc[a, m]:.3f}" for a in mean_df.index]
                              for m in mean_df.columns}, index=mean_df.index)
@@ -622,7 +641,7 @@ with tab_model:
     s_ = SUP["summary"].copy()
     st.dataframe(s_.style.format({c: "{:.3f}" for c in s_.columns if c != "Agent"}), hide_index=True,
                  width="stretch")
-    st.caption("Reliability and the fusion weights below are computed from the three train/test splits. "
+    st.caption(f"Reliability and the fusion weights below are computed from {rel_basis}. "
                "Fusion weights: " + " · ".join(f"{k_} {v:.1%}" for k_, v in SUP["weights"].items()))
 
     st.markdown("**Diagnostic agents on each held-out test split**")
