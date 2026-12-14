@@ -1,12 +1,8 @@
-# Template only. After you run train_and_save.py it writes a version-PINNED requirements.txt next to
-# model_artifacts.joblib: use THAT file when you run or deploy the app, so the saved models load with
-# exactly the library versions they were trained with.
-# PyTorch is NOT needed to run the app (only to train it).
 streamlit>=1.50
-numpy
-pandas
-scikit-learn
-xgboost
-catboost
-joblib
-shap
+numpy==2.4.6
+pandas==2.2.3
+scikit-learn==1.6.1
+xgboost==3.4.1
+catboost==1.2.10
+joblib==1.6.0
+shap==0.54.1
