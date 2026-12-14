@@ -352,8 +352,9 @@ def data_partitioning(df: pd.DataFrame, seed: int, class_imbalance: bool, verbos
         scaler = StandardScaler()
         X_tr_s = pd.DataFrame(scaler.fit_transform(X_tr), columns=feature_names, index=X_tr.index)
         X_te_s = pd.DataFrame(scaler.transform(X_te), columns=feature_names, index=X_te.index)
+        # X_*_raw = the same rows BEFORE scaling and feature selection (RFECV is fitted on these, as in the notebook)
         experiments[name] = {"X_train": X_tr_s, "X_test": X_te_s, "y_train": y_tr, "y_test": y_te,
-                             "scaler": scaler}
+                             "X_train_raw": X_tr, "X_test_raw": X_te, "scaler": scaler}
         if verbose:
             print(f"  split {name}: train={len(X_tr_s)} test={len(X_te_s)} "
                   f"train class balance={np.bincount(y_tr)}")

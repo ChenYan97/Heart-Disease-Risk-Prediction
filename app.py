@@ -3,7 +3,7 @@
 Diagnostic Agent A (stacking: Random Forest + Gradient Boosting + neural network → logistic regression)
 Diagnostic Agent B (soft voting: CatBoost + Random Forest + XGBoost + SVM + Logistic Regression)
         →  Supervisory Agent (reliability-weighted fusion, validated with 5-fold cross-validation)
-        →  SHAP explanation
+        →  Kernel SHAP explanation of the most reliable agent
 Feature selection: Recursive Feature Elimination (RFECV). The form only asks for the inputs the final model
 actually uses, so features RFE removed are never requested.
 Requires `model_artifacts.joblib` produced by `train_and_save.py`.
@@ -139,6 +139,22 @@ try:
 except Exception as e:  # noqa: BLE001
     stop_with_setup_help(e)
 
+_REQUIRED = {"": ["meta", "prep", "agents", "supervisor", "performance", "explainer"],
+             "meta": ["positive_class", "deploy_split", "trained_at", "n_rows", "n_features", "dataset_file"],
+             "prep": ["knn_cols", "cat_cols", "encoders", "imputer", "encoding_spec", "feature_names", "scaler",
+                      "schema", "derived", "bpcat_labels"],
+             "supervisor": ["weights", "summary", "fused_metrics"],
+             "explainer": ["model"]}
+_missing = [(f"{sec}." if sec else "") + k for sec, keys in _REQUIRED.items() for k in keys
+            if k not in (ART if not sec else ART.get(sec, {}))]
+if _missing:
+    st.error("This `model_artifacts.joblib` was created by an older or different version of `train_and_save.py` "
+             "and is not compatible with this `app.py`.")
+    st.markdown("**Fix:** re-run the *latest* `train_and_save.py` on your dataset, then replace `model_artifacts.joblib` "
+                "(and `requirements.txt`) with the new files.")
+    st.code("Missing: " + ", ".join(_missing))
+    st.stop()
+
 META, PREP, SUP = ART["meta"], ART["prep"], ART["supervisor"]
 SCHEMA = PREP["schema"]
 POS = META["positive_class"]
@@ -257,9 +273,16 @@ def clear_form(units: str):
 # Prediction + explanation
 # =============================================================================================
 @st.cache_resource(show_spinner=False)
-def _tree_explainer(_model, cache_key: str):
+def _tree_explainer(_model, cache_key: str):          # only for model files saved by older versions
     import shap
     return shap.TreeExplainer(_model)
+
+
+@st.cache_resource(show_spinner=False)
+def _shap_background(_background: pd.DataFrame, k: int, cache_key: str):
+    """k-means summary of the training data (as in the notebook); built once, then shared read-only."""
+    import shap
+    return shap.kmeans(_background, k)
 
 
 def _class1(sv) -> np.ndarray:
@@ -283,8 +306,15 @@ def explain(out: dict) -> pd.DataFrame | None:
     ex = EXPLAINER
     X = out["X_final"] if ex.get("input") == "unscaled" else out["X_scaled"]   # the explainer was fitted on unscaled values
     try:
-        expl = _tree_explainer(ex["model"], f"{ex['name']}|{META['trained_at']}")
-        sv = _class1(expl.shap_values(X[EXPL_FEATS], check_additivity=False))
+        if ex.get("kind") == "kernel":       # Kernel SHAP on the most reliable agent, as in the notebook
+            import shap
+            bg = _shap_background(ex["background"], ex.get("kmeans_k", 50), f"{ex['name']}|{META['trained_at']}")
+            explainer = shap.KernelExplainer(ex["model"].predict_proba, bg)   # a new one per call: safe for many users
+            np.random.seed(0)                                                 # same patient -> same explanation
+            sv = _class1(explainer.shap_values(X[EXPL_FEATS].to_numpy(), nsamples=ex.get("nsamples", 500), silent=True))
+        else:                                # explainers saved by older versions: TreeExplainer on one model
+            expl = _tree_explainer(ex["model"], f"{ex['name']}|{META['trained_at']}")
+            sv = _class1(expl.shap_values(X[EXPL_FEATS], check_additivity=False))
     except Exception:  # SHAP unavailable → app still works without the explanation
         return None
     df = pd.DataFrame({"feature": EXPL_FEATS, "impact": sv})
@@ -500,9 +530,14 @@ with tab_assess:
             if downs:
                 bits.append("pulling it **down**: " + ", ".join(downs))
             st.markdown("Main factors " + "; ".join(bits) + ".")
-            st.caption(f"SHAP values from a standalone {EXPLAINER['name'].replace('_', ' ')} model trained on the "
-                       f"{len(EXPL_FEATS)} features RFE selected (as in the notebook's interpretation step). "
-                       "A guide to what drives the estimate, not an exact breakdown of the fused score.")
+            if EXPLAINER.get("kind") == "kernel":
+                st.caption(f"Kernel SHAP explanation of the **{EXPLAINER['agent_name']}** (the more reliable diagnostic agent), "
+                           f"on the {len(EXPL_FEATS)} features RFE selected, as in the notebook's interpretation step. "
+                           "It explains that agent's own estimate, not the fused score.")
+            else:
+                st.caption(f"SHAP values from a standalone {EXPLAINER['name'].replace('_', ' ')} model trained on the "
+                           f"{len(EXPL_FEATS)} features RFE selected. A guide to what drives the estimate, "
+                           "not an exact breakdown of the fused score.")
         else:
             st.info("Feature explanation is unavailable in this environment (SHAP not installed).")
 
@@ -524,9 +559,18 @@ with tab_assess:
 with tab_model:
     kf = SUP.get("kfold")
     k = kf["n_splits"] if kf else META.get("kfold_splits", 5)
-    _n_sp, _n_fo = SUP.get("n_splits_used", 3), SUP.get("n_folds_used", 0)
-    rel_basis = (f"the {_n_sp} train/test splits and the {_n_fo} cross-validation folds "
-                 f"({_n_sp + _n_fo} evaluations per agent)" if _n_fo else f"the {_n_sp} train/test splits")
+    _n_sp = SUP.get("n_splits_used", 3)
+    _n_kf = SUP.get("n_kfold_rows_used", SUP.get("n_folds_used", 0))      # older files used n_folds_used
+    _src = SUP.get("reliability_source", "splits-and-folds" if _n_kf else "splits")
+    if _src == "splits-and-kfold-mean":
+        rel_basis = f"the {_n_sp} train/test splits and the {k}-fold cross-validation mean ({_n_sp + 1} evaluations per agent)"
+        _kf_feeds = " Their mean also feeds the reliability scores below."
+    elif _n_kf:
+        rel_basis = (f"the {_n_sp} train/test splits and the {_n_kf} cross-validation folds "
+                     f"({_n_sp + _n_kf} evaluations per agent)")
+        _kf_feeds = " These per-fold results also feed the reliability scores below."
+    else:
+        rel_basis, _kf_feeds = f"the {_n_sp} train/test splits", ""
     st.subheader("The agentic pipeline")
     st.markdown(
         "- **Data preparation** – column standardisation, duplicate & impossible-value removal, cross-filling of "
@@ -541,7 +585,7 @@ with tab_model:
         f"agent's *reliability* = mean F1 ÷ (1 + std of F1 across {rel_basis}), so an agent must be both "
         "accurate **and** consistent. The final estimate is the reliability-weighted average of the two agents' "
         "probabilities.\n"
-        "- **Interpretation** – SHAP shows which factors drive an individual estimate.")
+        "- **Interpretation** – Kernel SHAP shows which factors drive the estimate of the most reliable agent.")
 
     # ---- RFE feature selection
     if RFE:
@@ -576,6 +620,14 @@ with tab_model:
                            "feature importances, so the RBF-kernel SVM is compared but never used as the selector."
                            + ("" if RFE.get("selector_requested") == "auto" else
                               " This model was trained with the selector forced to Gradient Boosting."))
+        if ag and ag.get("split_f1") is not None:
+            with st.expander("Which split the agents' RFECV was fitted on"):
+                _sf = ag["split_f1"].copy()
+                _sf["Used for RFECV"] = ["✅ best F1" if str(sp) == str(ag["fit_on"]).split(" ")[0] else "" for sp in _sf["Split"]]
+                st.dataframe(_sf.style.format({"Accuracy": "{:.3f}", "F1-Score": "{:.3f}"}), hide_index=True, width="stretch")
+                st.caption(f"The {RFE['selector'].replace('_', ' ')} model was trained on every train/test split (all features) "
+                           "and scored on its test part. RFECV was then fitted on the training data of the split with the "
+                           "best F1, and that feature selection was applied to all three splits.")
         m1, m2, m3 = st.columns(3)
         m1.metric("Features available", len(ALL_FEATS))
         m2.metric("Used by the diagnostic agents", len(AGENT_FEATS))
@@ -616,7 +668,7 @@ with tab_model:
                    "data (class ratio preserved in every fold). Values are mean ± standard deviation across folds; "
                    "a small ± means the agent performs consistently regardless of which patients it is tested on."
                    + (f" Cross-validation used the {kf['n_features']} RFE-selected features." if kf.get("n_features") else "")
-                   + (" These per-fold results also feed the reliability scores below." if _n_fo else ""))
+                   + _kf_feeds)
         mean_df, std_df = kf["mean"], kf["std"]
         view = pd.DataFrame({m: [f"{mean_df.loc[a, m]:.3f} ± {std_df.loc[a, m]:.3f}" for a in mean_df.index]
                              for m in mean_df.columns}, index=mean_df.index)
@@ -653,9 +705,16 @@ with tab_model:
     st.dataframe(f.style.format({c: "{:.3f}" for c in f.columns if c != "Experiment"}),
                  hide_index=True, width="stretch")
 
+    _fk = SUP.get("fused_kfold")
+    if _fk and _fk.get("n_folds"):
+        st.markdown(f"**Fused (Supervisory) decision across the {_fk['n_folds']} cross-validation folds** — mean ± std")
+        _fkt = pd.DataFrame([{c.replace("_", " ").title(): f"{_fk['mean'][c]:.3f} ± {_fk['std'][c]:.3f}"
+                              for c in ("accuracy", "precision", "recall", "f1_score", "agent_agreement")}])
+        st.dataframe(_fkt, hide_index=True, width="stretch")
+
     gi = ART["explainer"].get("global_importance")
     if gi is not None:
-        st.subheader("Global feature importance (SHAP)")
+        st.subheader("Global feature importance (SHAP)" + (f" · {EXPLAINER['agent_name']}" if EXPLAINER.get("kind") == "kernel" else ""))
         g = gi.head(12).copy()
         g["feature"] = g["feature"].map(pretty_feature)
         st.altair_chart(alt.Chart(g).mark_bar(cornerRadiusEnd=3, color="#d6336c")
